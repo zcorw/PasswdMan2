@@ -26,6 +26,12 @@ class RegisterPayload(LoginPayload):
     encrypted_vault_key: str = Field(alias="encryptedVaultKey", min_length=1, max_length=65536)
 
 
+class OidcBindStartPayload(BaseModel):
+    return_to: str | None = Field(default="/settings", alias="returnTo", max_length=512)
+
+    model_config = {"populate_by_name": True}
+
+
 def validate_login_payload(payload: Any) -> LoginPayload:
     return LoginPayload.model_validate(payload)
 

@@ -1,8 +1,8 @@
-import { Button, Stack, TextField, Typography } from '@mui/material';
-import { FormEvent } from 'react';
-import { useState } from 'react';
+import { Alert, Button, Stack, TextField, Typography } from '@mui/material';
+import { FormEvent, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
+import { getAuthConfig } from '../features/auth/authApi';
 import { useAuth } from '../features/auth/authStore';
 import {
   hasRegisterFormErrors,
@@ -24,6 +24,39 @@ export function RegisterPage() {
   const [formErrors, setFormErrors] = useState<RegisterFormErrors>({});
   const [submitError, setSubmitError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [registrationEnabled, setRegistrationEnabled] = useState(true);
+
+  useEffect(() => {
+    let ignore = false;
+    void getAuthConfig()
+      .then((config) => {
+        if (!ignore) {
+          setRegistrationEnabled(config.registrationEnabled);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  if (!registrationEnabled) {
+    return (
+      <MobileAppLayout>
+        <Stack spacing={3} sx={{ pt: 0.5 }}>
+          <Typography variant="h2" component="h1">
+            Create account
+          </Typography>
+          <Alert severity="info">
+            Local password registration is disabled. Sign in with Pocket ID first; authorized new accounts will initialize their vault after sign-in.
+          </Alert>
+          <Button type="button" variant="contained" fullWidth onClick={() => navigate(routes.login)}>
+            Back to sign in
+          </Button>
+        </Stack>
+      </MobileAppLayout>
+    );
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

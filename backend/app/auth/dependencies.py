@@ -29,4 +29,7 @@ def active_session_from_cookie(
         db.commit()
         return None
 
+    if settings.auth_mode == "oidc" and session.auth_method == "password":
+        return None
+
     return session

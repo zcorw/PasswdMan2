@@ -106,8 +106,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const register = useCallback(async (credentials: RegisterCredentials) => authApi.register(credentials), []);
 
   const logout = useCallback(async () => {
-    await authApi.logout();
-    dispatch({ type: 'unauthenticated' });
+    try {
+      await authApi.logout();
+    } finally {
+      dispatch({ type: 'unauthenticated' });
+    }
   }, []);
 
   const contextValue = useMemo<AuthContextValue>(

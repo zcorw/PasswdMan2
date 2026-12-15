@@ -84,19 +84,27 @@ export function vaultKeyReducer(state: VaultKeyState, action: VaultKeyAction): V
 }
 
 export function VaultKeyProvider({ children }: { children: ReactNode }) {
-  const { status: authStatus } = useAuth();
+  const { status: authStatus, user } = useAuth();
   const [state, dispatch] = useReducer(vaultKeyReducer, initialVaultKeyState);
   const lastActivityAtRef = useRef(Date.now());
+  const lastUserIdRef = useRef<string | null>(null);
 
   const clearVaultKey = useCallback(() => {
     dispatch({ type: 'clear' });
   }, []);
 
   useEffect(() => {
+    const currentUserId = user?.id ?? null;
     if (authStatus === 'unauthenticated') {
+      lastUserIdRef.current = null;
+      clearVaultKey();
+      return;
+    }
+    if (lastUserIdRef.current !== null && currentUserId !== lastUserIdRef.current) {
       clearVaultKey();
     }
-  }, [authStatus, clearVaultKey]);
+    lastUserIdRef.current = currentUserId;
+  }, [authStatus, clearVaultKey, user?.id]);
 
   useEffect(() => {
     if (state.status !== 'unlocked') {

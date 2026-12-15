@@ -1,8 +1,21 @@
+export type AuthMode = 'local' | 'hybrid' | 'oidc';
+
+export interface AuthConfig {
+  authMode: AuthMode;
+  passwordLoginEnabled: boolean;
+  registrationEnabled: boolean;
+  oidcEnabled: boolean;
+  oidcProviderName: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
   status: string;
   createdAt: string;
+  oidcBound?: boolean;
+  oidcIssuer?: string | null;
+  hasVault?: boolean;
 }
 
 export interface AuthSession {
@@ -40,6 +53,14 @@ export interface LogoutResult {
   loggedOut: boolean;
 }
 
+export interface OidcBindStartResult {
+  authorizationUrl: string;
+}
+
+export interface RevokeAllSessionsResult {
+  revokedCount: number;
+}
+
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated';
 
 export interface AuthState {
@@ -48,4 +69,3 @@ export interface AuthState {
   status: AuthStatus;
   user: AuthUser | null;
 }
-

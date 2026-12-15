@@ -9,6 +9,7 @@ describe('application routes', () => {
       "login: '/login'",
       "register: '/register'",
       "vault: '/vault'",
+      "vaultInit: '/vault/init'",
       "vaultUnlock: '/vault/unlock'",
       "itemDetail: '/items/:itemId'",
       "itemNew: '/items/new'",
@@ -33,6 +34,7 @@ describe('application routes', () => {
     expect(routesSource).toContain('<LoginPage />');
     expect(routesSource).toContain('<RegisterPage />');
     expect(routesSource).toContain('<VaultPage />');
+    expect(routesSource).toContain('<VaultInitPage />');
     expect(routesSource).toContain('<VaultUnlockPage />');
     expect(routesSource).toContain('<ItemDetailPage />');
     expect(routesSource).toContain('<ItemFormPage />');
