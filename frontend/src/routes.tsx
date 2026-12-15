@@ -10,6 +10,7 @@ import { LoginPage } from './pages/LoginPage';
 import { PasswordGeneratorPage } from './pages/PasswordGeneratorPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { VaultInitPage } from './pages/VaultInitPage';
 import { VaultUnlockPage } from './pages/VaultUnlockPage';
 import { VaultPage } from './pages/VaultPage';
 import { routes } from './routePaths';
@@ -41,6 +42,14 @@ export function AppRoutes() {
             <VaultUnlockedRoute>
               <VaultPage />
             </VaultUnlockedRoute>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path={routes.vaultInit}
+        element={
+          <ProtectedRoute>
+            <VaultInitPage />
           </ProtectedRoute>
         }
       />

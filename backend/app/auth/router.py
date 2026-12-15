@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
@@ -11,14 +12,25 @@ from sqlalchemy.orm import Session as DbSession
 from app.audit.service import record_audit_event
 from app.auth.dependencies import active_session_from_cookie
 from app.auth.models import Session, User
-from app.auth.schemas import validate_login_payload, validate_register_payload
+from app.auth.oidc import (
+    OidcFlowError,
+    complete_oidc_callback,
+    start_oidc_flow,
+)
+from app.auth.schemas import OidcBindStartPayload, validate_login_payload, validate_register_payload
 from app.auth.security import (
-    create_session_token,
     hash_password,
-    hash_session_token,
     normalize_utc,
     utc_now,
     verify_password,
+)
+from app.auth.service import (
+    clear_session_cookie,
+    create_user_session,
+    get_user_oidc_identity,
+    session_data,
+    set_session_cookie,
+    user_data,
 )
 from app.crypto.transport import CryptoEnvelopeError, get_nonce_store, get_server_key_provider
 from app.db import get_db
@@ -28,25 +40,6 @@ from app.vault.models import Vault
 
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-
-
-def user_data(user: User) -> dict[str, Any]:
-    return {
-        "id": user.id,
-        "email": user.email,
-        "status": user.status,
-        "createdAt": normalize_utc(user.created_at).isoformat().replace("+00:00", "Z"),
-    }
-
-
-def session_data(session: Session) -> dict[str, Any]:
-    return {
-        "id": session.id,
-        "ipAddress": session.ip_address,
-        "userAgent": session.user_agent,
-        "createdAt": normalize_utc(session.created_at).isoformat().replace("+00:00", "Z"),
-        "expiresAt": normalize_utc(session.expires_at).isoformat().replace("+00:00", "Z"),
-    }
 
 
 def registration_vault_data(vault: Vault) -> dict[str, Any]:
@@ -68,12 +61,173 @@ def decrypt_payload(request: Request, envelope: dict[str, Any], validator):
         return error_response(request, "INVALID_AUTH_PAYLOAD", "Invalid email or password", 422)
 
 
+@router.get("/config")
+def auth_config(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    response = ok_response(
+        request,
+        {
+            "authMode": settings.auth_mode,
+            "passwordLoginEnabled": settings.password_login_enabled,
+            "registrationEnabled": settings.password_login_enabled,
+            "oidcEnabled": settings.oidc_enabled,
+            "oidcProviderName": settings.oidc_provider_name,
+        },
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/oidc/login")
+def oidc_login(
+    request: Request,
+    return_to: str | None = Query(default="/vault", alias="returnTo"),
+    db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    if not settings.oidc_enabled:
+        return error_response(request, "OIDC_DISABLED", "OIDC single sign-on is not enabled", 403)
+
+    redirect_response = RedirectResponse(url="/login", status_code=302)
+    redirect_response.headers["Cache-Control"] = "no-store"
+    try:
+        authorization_url = start_oidc_flow(
+            db,
+            settings,
+            redirect_response,
+            intent="login",
+            return_to=return_to,
+        )
+    except OidcFlowError:
+        return error_response(
+            request,
+            "OIDC_PROVIDER_UNAVAILABLE",
+            "Identity provider is currently unavailable",
+            502,
+        )
+
+    redirect_response.headers["location"] = authorization_url
+    return redirect_response
+
+
+@router.get("/oidc/callback")
+def oidc_callback(
+    request: Request,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> RedirectResponse:
+    redirect_response = RedirectResponse(url="/login", status_code=302)
+    redirect_response.headers["Cache-Control"] = "no-store"
+    target_url = complete_oidc_callback(
+        db,
+        settings,
+        request,
+        redirect_response,
+        code=code,
+        state=state,
+        error=error,
+    )
+    redirect_response.headers["location"] = target_url
+    return redirect_response
+
+
+@router.post("/oidc/bind")
+def oidc_bind_start(
+    request: Request,
+    payload: OidcBindStartPayload | None = None,
+    db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    if not settings.oidc_enabled:
+        return error_response(request, "OIDC_DISABLED", "OIDC single sign-on is not enabled", 403)
+
+    session = active_session_from_cookie(request, db, settings)
+    if session is None:
+        return error_response(request, "UNAUTHENTICATED", "Authentication required", 401)
+
+    response = ok_response(request, {"authorizationUrl": ""})
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        authorization_url = start_oidc_flow(
+            db,
+            settings,
+            response,
+            intent="bind",
+            return_to=payload.return_to if payload else "/settings",
+            bind_user_id=session.user_id,
+        )
+    except OidcFlowError:
+        return error_response(
+            request,
+            "OIDC_PROVIDER_UNAVAILABLE",
+            "Identity provider is currently unavailable",
+            502,
+        )
+
+    final_response = ok_response(request, {"authorizationUrl": authorization_url})
+    final_response.headers["Cache-Control"] = "no-store"
+    for key, value in response.raw_headers:
+        if key.lower() == b"set-cookie":
+            final_response.raw_headers.append((key, value))
+    return final_response
+
+
+@router.delete("/oidc/binding")
+def oidc_unbind(
+    request: Request,
+    db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    session = active_session_from_cookie(request, db, settings)
+    if session is None:
+        return error_response(request, "UNAUTHENTICATED", "Authentication required", 401)
+
+    if settings.auth_mode == "oidc":
+        return error_response(
+            request,
+            "OIDC_UNBIND_FORBIDDEN",
+            "Cannot unbind OIDC identity while password login is disabled",
+            409,
+        )
+
+    identity = get_user_oidc_identity(db, session.user_id)
+    if identity is not None:
+        previous_issuer = identity.issuer
+        db.delete(identity)
+        record_audit_event(
+            db,
+            request,
+            user_id=session.user_id,
+            action="auth.oidc_unbound",
+            resource_type="user",
+            resource_id=session.user_id,
+            metadata={"issuer": previous_issuer},
+        )
+        db.commit()
+
+    return ok_response(request, {"user": user_data(session.user, db)})
+
+
 @router.post("/register")
 def register(
     request: Request,
     envelope: dict[str, Any],
     db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> Response:
+    if not settings.password_login_enabled:
+        return error_response(
+            request,
+            "REGISTRATION_DISABLED",
+            "Local password registration is disabled; sign in with single sign-on",
+            403,
+        )
+
     auth_payload = decrypt_payload(request, envelope, validate_register_payload)
     if isinstance(auth_payload, Response):
         return auth_payload
@@ -105,7 +259,11 @@ def register(
 
     db.refresh(user)
     db.refresh(vault)
-    return ok_response(request, {"user": user_data(user), "vault": registration_vault_data(vault)}, status_code=201)
+    return ok_response(
+        request,
+        {"user": user_data(user, db), "vault": registration_vault_data(vault)},
+        status_code=201,
+    )
 
 
 @router.post("/login")
@@ -115,6 +273,14 @@ def login(
     db: DbSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
+    if not settings.password_login_enabled:
+        return error_response(
+            request,
+            "PASSWORD_AUTH_DISABLED",
+            "Local password login is disabled; sign in with single sign-on",
+            403,
+        )
+
     auth_payload = decrypt_payload(request, envelope, validate_login_payload)
     if isinstance(auth_payload, Response):
         return auth_payload
@@ -140,39 +306,29 @@ def login(
     user.locked_until = None
     user.updated_at = now
 
-    token = create_session_token()
-    session = Session(
-        user_id=user.id,
-        token_hash=hash_session_token(token),
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-        expires_at=now + timedelta(minutes=settings.session_ttl_minutes),
-        created_at=now,
+    session, token, ttl_minutes = create_user_session(
+        db,
+        request,
+        settings,
+        user,
+        auth_method="password",
+        audit_action="auth.login",
+        rotate_existing=True,
     )
-    db.add(session)
-    record_audit_event(db, request, user_id=user.id, action="auth.login", resource_type="session", resource_id=session.id)
     db.commit()
     db.refresh(session)
 
     response = ok_response(
         request,
         {
-            "user": user_data(user),
+            "user": user_data(user, db),
             "session": {
                 "id": session.id,
                 "expiresAt": normalize_utc(session.expires_at).isoformat().replace("+00:00", "Z"),
             },
         },
     )
-    response.set_cookie(
-        settings.session_cookie_name,
-        token,
-        max_age=settings.session_ttl_minutes * 60,
-        httponly=True,
-        secure=settings.session_cookie_secure,
-        samesite=settings.session_cookie_samesite,
-        path="/",
-    )
+    set_session_cookie(response, token, settings, ttl_minutes=ttl_minutes)
     return response
 
 
@@ -197,13 +353,7 @@ def logout(
         db.commit()
 
     response = ok_response(request, {"loggedOut": True})
-    response.delete_cookie(
-        settings.session_cookie_name,
-        path="/",
-        secure=settings.session_cookie_secure,
-        samesite=settings.session_cookie_samesite,
-        httponly=True,
-    )
+    clear_session_cookie(response, settings)
     return response
 
 
@@ -220,7 +370,7 @@ def current_session(
     return ok_response(
         request,
         {
-            "user": user_data(session.user),
+            "user": user_data(session.user, db),
             "session": {
                 "id": session.id,
                 "expiresAt": normalize_utc(session.expires_at).isoformat().replace("+00:00", "Z"),
@@ -246,6 +396,41 @@ def list_sessions(
         .order_by(Session.created_at.desc())
     ).all()
     return ok_response(request, {"sessions": [session_data(item) for item in sessions]})
+
+
+@router.post("/sessions/revoke-all")
+def revoke_all_sessions(
+    request: Request,
+    db: DbSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    session = active_session_from_cookie(request, db, settings)
+    if session is None:
+        return error_response(request, "UNAUTHENTICATED", "Authentication required", 401)
+
+    now = utc_now()
+    active_sessions = db.scalars(
+        select(Session)
+        .where(Session.user_id == session.user_id)
+        .where(Session.status == "active")
+    ).all()
+    for item in active_sessions:
+        item.status = "revoked"
+        item.revoked_at = now
+
+    record_audit_event(
+        db,
+        request,
+        user_id=session.user_id,
+        action="auth.sessions_revoked_all",
+        resource_type="session",
+        metadata={"count": len(active_sessions)},
+    )
+    db.commit()
+
+    response = ok_response(request, {"revokedCount": len(active_sessions)})
+    clear_session_cookie(response, settings)
+    return response
 
 
 @router.delete("/sessions/{session_id}")

@@ -2,19 +2,26 @@ import { Button, Stack, TextField, Typography } from '@mui/material';
 import { FormEvent, useState } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 
+import { useAuth } from '../features/auth/authStore';
 import { getVault } from '../features/vault/vaultApi';
 import { useVaultKey } from '../features/vault/vaultKeyStore';
+import { ApiClientError } from '../lib/apiClient';
 import { MobileAppLayout } from '../layouts/MobileAppLayout';
 import { routes } from '../routePaths';
 
 export function VaultUnlockPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { unlockVaultKey, vaultKey } = useVaultKey();
+  const { logout, user } = useAuth();
+  const { clearVaultKey, unlockVaultKey, vaultKey } = useVaultKey();
   const [masterPassword, setMasterPassword] = useState('');
   const [formError, setFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const nextPath = getSafeNextPath(searchParams.get('next'));
+
+  if (user?.hasVault === false) {
+    return <Navigate to={routes.vaultInit} replace />;
+  }
 
   if (vaultKey) {
     return <Navigate to={nextPath} replace />;
@@ -35,10 +42,20 @@ export function VaultUnlockPage() {
       await unlockVaultKey(masterPassword, vault.encryptedVaultKey);
       navigate(nextPath, { replace: true });
     } catch (error) {
+      if (error instanceof ApiClientError && error.code === 'VAULT_NOT_FOUND') {
+        navigate(routes.vaultInit, { replace: true });
+        return;
+      }
       setFormError(error instanceof Error ? error.message : 'Unable to unlock vault.');
     } finally {
       setIsSubmitting(false);
     }
+  }
+
+  async function handleSignOut() {
+    clearVaultKey();
+    await logout();
+    navigate(routes.login, { replace: true });
   }
 
   return (
@@ -72,9 +89,14 @@ export function VaultUnlockPage() {
           />
         </Stack>
 
-        <Button disabled={isSubmitting} type="submit" variant="contained" fullWidth sx={{ minHeight: 50 }}>
-          {isSubmitting ? 'Unlocking' : 'Unlock vault'}
-        </Button>
+        <Stack spacing={1.5}>
+          <Button disabled={isSubmitting} type="submit" variant="contained" fullWidth sx={{ minHeight: 50 }}>
+            {isSubmitting ? 'Unlocking' : 'Unlock vault'}
+          </Button>
+          <Button type="button" variant="text" fullWidth onClick={handleSignOut}>
+            Sign out
+          </Button>
+        </Stack>
       </Stack>
     </MobileAppLayout>
   );
@@ -85,7 +107,12 @@ function getSafeNextPath(next: string | null): string {
     return routes.vault;
   }
 
-  if (next === routes.login || next === routes.register || next === routes.vaultUnlock) {
+  if (
+    next === routes.login ||
+    next === routes.register ||
+    next === routes.vaultUnlock ||
+    next === routes.vaultInit
+  ) {
     return routes.vault;
   }
 

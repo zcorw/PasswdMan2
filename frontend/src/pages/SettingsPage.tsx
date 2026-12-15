@@ -12,10 +12,19 @@ import {
   Typography,
 } from '@mui/material';
 import { FormEvent, useEffect, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { ImportExportActions } from '../components/common/ImportExportActions';
 import { PageState } from '../components/common/PageState';
+import {
+  getAuthConfig,
+  revokeAllSessions,
+  startOidcBind,
+  unbindOidcIdentity,
+} from '../features/auth/authApi';
 import { useAuth } from '../features/auth/authStore';
+import type { AuthConfig } from '../features/auth/authTypes';
+import { getOidcErrorMessage } from '../features/auth/oidcMessages';
 import { listSessions, mapSessionToView, revokeSession, type ActiveSessionView } from '../features/auth/sessionsApi';
 import { createRecoveryCode } from '../features/security/recoveryCode';
 import { useNotification } from '../features/ui/notificationStore';
@@ -28,12 +37,18 @@ import { getVault, syncVault } from '../features/vault/vaultApi';
 import { useVaultKey } from '../features/vault/vaultKeyStore';
 import { rewrapEncryptedVaultKey } from '../lib/vaultCrypto';
 import { MobileAppLayout } from '../layouts/MobileAppLayout';
+import { routes } from '../routePaths';
 import { appTokens } from '../theme';
 
 export function SettingsPage() {
-  const { session: currentSession } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { logout, restoreSession, session: currentSession, user } = useAuth();
   const { notify } = useNotification();
-  const { encryptedVaultKey, setUnlockedVaultKey, vaultKey } = useVaultKey();
+  const { clearVaultKey, encryptedVaultKey, setUnlockedVaultKey, vaultKey } = useVaultKey();
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [oidcBusy, setOidcBusy] = useState(false);
+  const [revokingAll, setRevokingAll] = useState(false);
   const [currentMasterPassword, setCurrentMasterPassword] = useState('');
   const [nextMasterPassword, setNextMasterPassword] = useState('');
   const [confirmMasterPassword, setConfirmMasterPassword] = useState('');
@@ -45,6 +60,40 @@ export function SettingsPage() {
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsError, setSessionsError] = useState('');
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let ignore = false;
+    void getAuthConfig()
+      .then((config) => {
+        if (!ignore) {
+          setAuthConfig(config);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const bound = searchParams.get('oidcBound');
+    const oidcError = searchParams.get('oidcError');
+    if (!bound && !oidcError) {
+      return;
+    }
+
+    if (bound === '1') {
+      notify('Pocket ID identity bound to this account.', 'success');
+      void restoreSession();
+    } else if (oidcError) {
+      notify(getOidcErrorMessage(oidcError) ?? 'Unable to bind Pocket ID identity.', 'error');
+    }
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('oidcBound');
+    nextParams.delete('oidcError');
+    setSearchParams(nextParams, { replace: true });
+  }, [notify, restoreSession, searchParams, setSearchParams]);
 
   useEffect(() => {
     let ignore = false;
@@ -129,6 +178,50 @@ export function SettingsPage() {
   function handleDismissRecoveryCode() {
     setRecoveryCode(null);
     setRecoveryCodeDismissed(true);
+  }
+
+  async function handleStartOidcBind() {
+    setOidcBusy(true);
+    try {
+      const { authorizationUrl } = await startOidcBind(routes.settings);
+      window.location.assign(authorizationUrl);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Unable to start Pocket ID binding.', 'error');
+      setOidcBusy(false);
+    }
+  }
+
+  async function handleUnbindOidc() {
+    setOidcBusy(true);
+    try {
+      await unbindOidcIdentity();
+      await restoreSession();
+      notify('Pocket ID identity unbound from this account.', 'success');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Unable to unbind Pocket ID identity.', 'error');
+    } finally {
+      setOidcBusy(false);
+    }
+  }
+
+  async function handleSignOutCurrent() {
+    clearVaultKey();
+    await logout();
+    navigate(routes.login, { replace: true });
+  }
+
+  async function handleRevokeAllSessions() {
+    setRevokingAll(true);
+    try {
+      await revokeAllSessions();
+      clearVaultKey();
+      await restoreSession();
+      navigate(routes.login, { replace: true });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Unable to revoke all sessions.', 'error');
+    } finally {
+      setRevokingAll(false);
+    }
   }
 
   async function handleRevokeSession(sessionId: string) {
@@ -240,10 +333,67 @@ export function SettingsPage() {
           </Stack>
         </Paper>
 
+        <Paper variant="outlined" sx={{ borderRadius: appTokens.radii.card, p: 2 }}>
+          <Stack spacing={1.5}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center">
+              <Stack direction="row" spacing={1} alignItems="center">
+                <ShieldOutlinedIcon color="primary" />
+                <Typography variant="h3" component="h2">
+                  {authConfig?.oidcProviderName ?? 'Pocket ID'} SSO
+                </Typography>
+              </Stack>
+              <Chip
+                label={user?.oidcBound ? 'Bound' : 'Not bound'}
+                size="small"
+                color={user?.oidcBound ? 'success' : 'default'}
+              />
+            </Stack>
+            <Typography variant="body2" color="text.secondary">
+              {user?.oidcBound
+                ? `Bound to ${user.oidcIssuer ?? 'identity provider'}. Passkey sign-in only authenticates your session; your master password still protects the Vault Key.`
+                : 'Bind your Pocket ID Passkey identity explicitly to enable single sign-on while keeping your existing account and encrypted vault.'}
+            </Typography>
+            {authConfig?.oidcEnabled ? (
+              <Stack direction="row" spacing={1.5}>
+                <Button disabled={oidcBusy} variant="contained" onClick={handleStartOidcBind}>
+                  {user?.oidcBound
+                    ? `Rebind ${authConfig.oidcProviderName}`
+                    : `Bind ${authConfig.oidcProviderName} Identity`}
+                </Button>
+                {user?.oidcBound && authConfig.authMode !== 'oidc' ? (
+                  <Button disabled={oidcBusy} color="error" variant="outlined" onClick={handleUnbindOidc}>
+                    Unbind
+                  </Button>
+                ) : null}
+              </Stack>
+            ) : (
+              <Typography variant="body2" color="text.secondary">
+                Single sign-on is currently disabled (AUTH_MODE=local).
+              </Typography>
+            )}
+          </Stack>
+        </Paper>
+
         <Stack spacing={1.5}>
-          <Typography variant="h3" component="h2">
-            Active sessions
-          </Typography>
+          <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+            <Typography variant="h3" component="h2">
+              Active sessions
+            </Typography>
+            <Stack direction="row" spacing={1}>
+              <Button size="small" variant="outlined" onClick={handleSignOutCurrent}>
+                Sign out
+              </Button>
+              <Button
+                size="small"
+                color="error"
+                variant="outlined"
+                disabled={revokingAll}
+                onClick={handleRevokeAllSessions}
+              >
+                {revokingAll ? 'Revoking' : 'Sign out all'}
+              </Button>
+            </Stack>
+          </Stack>
           {sessionsLoading ? <PageState message="Loading sessions." /> : null}
           {sessionsError ? <PageState message={sessionsError} tone="error" /> : null}
           {!sessionsLoading && !sessionsError && sessions.length === 0 ? (
